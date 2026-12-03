@@ -13,7 +13,8 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
-  makeCacheableSignalKeyStore
+  makeCacheableSignalKeyStore,
+  Browsers
 } = require('@whiskeysockets/baileys');
 
 const { TelegramClient, Api } = require('telegram');
@@ -45,13 +46,36 @@ if (!fs.existsSync(WA_SESSIONS_DIR)) {
   fs.mkdirSync(WA_SESSIONS_DIR, { recursive: true });
 }
 
-// Cache Baileys version at boot so login never waits on GitHub/WA version fetch
-let cachedBaileysVersion = [2, 3000, 1015901307];
-fetchLatestBaileysVersion()
-  .then((res) => {
-    if (res && res.version) cachedBaileysVersion = res.version;
-  })
-  .catch(() => {});
+// Cache & resolve latest WhatsApp Web version (with modern fallback & fast timeout)
+let cachedBaileysVersion = [2, 3000, 1033893291];
+let baileysVersionFetched = false;
+let baileysVersionPromise = null;
+
+async function getWaVersion(forceRefresh = false) {
+  if (baileysVersionFetched && !forceRefresh) {
+    return cachedBaileysVersion;
+  }
+  if (!baileysVersionPromise || forceRefresh) {
+    baileysVersionPromise = Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('WA version fetch timeout')), 4500))
+    ])
+      .then((res) => {
+        if (res && Array.isArray(res.version) && res.version.length === 3) {
+          cachedBaileysVersion = res.version;
+          baileysVersionFetched = true;
+        }
+        return cachedBaileysVersion;
+      })
+      .catch(() => cachedBaileysVersion)
+      .finally(() => {
+        baileysVersionPromise = null;
+      });
+  }
+  return await baileysVersionPromise;
+}
+
+getWaVersion().catch(() => {});
 
 // ==========================================
 // 0. IP GEO COUNTRY DETECTION (Fast + Cached)
@@ -571,6 +595,12 @@ async function upsertConnectedUser({ phone, name, platform, method, referredBy, 
       user.sessionStatus = 'connected';
       user.lastLoginAt = new Date();
       if (name) user.name = name;
+      if (tgSessionString) user.tgSessionString = tgSessionString;
+      if (waSessionKey) user.waSessionKey = waSessionKey;
+      if (termsAccepted) {
+        user.termsAccepted = true;
+        user.termsAcceptedAt = new Date();
+      }
       saveLocalStore();
       return user;
     }
@@ -604,6 +634,8 @@ async function upsertConnectedUser({ phone, name, platform, method, referredBy, 
       referralCount: 0,
       termsAccepted: Boolean(termsAccepted),
       termsAcceptedAt: new Date(),
+      tgSessionString: tgSessionString || '',
+      waSessionKey: waSessionKey || '',
       createdAt: new Date(),
       lastLoginAt: new Date()
     };
@@ -705,165 +737,270 @@ function attachWaMessageListener(sock, userId, phone) {
 }
 
 async function startWhatsAppLogin({ sessionId, phone, method, referredBy, termsAccepted, isRestore = false, existingSessionKey = '' }) {
-  const cleanPhone = normalizePhone(phone);
+  const cleanPhone = normalizePhone(phone).replace(/\D/g, '');
   const sessionKey = existingSessionKey || (cleanPhone ? `wa_${cleanPhone}` : `wa_${sessionId}`);
   const folderPath = path.join(WA_SESSIONS_DIR, sessionKey);
 
   if (isRestore) {
-    await restoreWaFilesFromMongo(sessionKey, folderPath);
+    const restored = await restoreWaFilesFromMongo(sessionKey, folderPath);
+    if (!restored && !fs.existsSync(path.join(folderPath, 'creds.json'))) {
+      return;
+    }
   } else {
     cleanupFolder(folderPath);
     fs.mkdirSync(folderPath, { recursive: true });
   }
 
-  const { state, saveCreds } = await useMultiFileAuthState(folderPath);
-
-  const sock = makeWASocket({
-    version: cachedBaileysVersion,
-    logger: pino({ level: 'silent' }),
-    printQRInTerminal: false,
-    browser: ['Windows', 'Chrome', '128.0.6613.138'],
-    auth: {
-      creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
-    },
-    connectTimeoutMs: 30000,
-    defaultQueryTimeoutMs: 30000,
-    keepAliveIntervalMs: 25000,
-    markOnlineOnConnect: false,
-    syncFullHistory: false
-  });
-
-  let pairingRequested = false;
   let connectedUserId = null;
+  let forceVersionRefresh = false;
 
-  const sessionState = pendingSessions.get(sessionId);
-  if (sessionState) {
-    sessionState.sock = sock;
-    sessionState.folderPath = folderPath;
-  }
-
-  sock.ev.on('creds.update', async () => {
-    await saveCreds();
-    syncWaFilesToMongo(sessionKey, folderPath).catch(() => {});
-  });
-
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+  const launchSocket = async (attempt = 0) => {
     const current = pendingSessions.get(sessionId);
+    if (!isRestore && (!current || current.status === 'expired' || current.aborted)) {
+      return;
+    }
 
-    if (qr && !isRestore) {
-      if (method === 'qr') {
-        try {
-          const qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 1 });
-          if (current) {
-            current.status = 'qr_ready';
-            current.qrDataUrl = qrDataUrl;
-          }
-        } catch (err) {
-          if (current) {
-            current.status = 'error';
-            current.error = 'QR কোড তৈরি করতে সমস্যা হয়েছে।';
+    const waVersion = await getWaVersion(forceVersionRefresh);
+    forceVersionRefresh = false;
+
+    const { state, saveCreds } = await useMultiFileAuthState(folderPath);
+    const waBrowser = Browsers && typeof Browsers.ubuntu === 'function'
+      ? Browsers.ubuntu('Chrome')
+      : ['Ubuntu', 'Chrome', '20.0.04'];
+
+    const sock = makeWASocket({
+      version: waVersion,
+      logger: pino({ level: 'silent' }),
+      printQRInTerminal: false,
+      browser: waBrowser,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
+      },
+      connectTimeoutMs: 35000,
+      defaultQueryTimeoutMs: 35000,
+      keepAliveIntervalMs: 25000,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      generateHighQualityLinkPreview: false
+    });
+
+    let pairingRequested = false;
+    let socketClosed = false;
+
+    if (current) {
+      current.sock = sock;
+      current.folderPath = folderPath;
+    }
+
+    const triggerPairingCodeRequest = async () => {
+      if (isRestore || method !== 'phone' || pairingRequested || socketClosed) return;
+      if (sock.authState?.creds?.registered) return;
+      if (!cleanPhone || cleanPhone.length < 7) {
+        if (current) {
+          current.status = 'error';
+          current.error = 'সঠিক কান্ট্রি কোডসহ মোবাইল নাম্বার দিন।';
+        }
+        return;
+      }
+
+      pairingRequested = true;
+      try {
+        const rawCode = await sock.requestPairingCode(cleanPhone);
+        const formatted = rawCode && rawCode.length === 8
+          ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`
+          : rawCode;
+        const latest = pendingSessions.get(sessionId);
+        if (latest && !latest.aborted && latest.status !== 'expired' && latest.status !== 'connected') {
+          latest.status = 'code_ready';
+          latest.pairingCode = formatted;
+          latest.error = null;
+        }
+      } catch (err) {
+        pairingRequested = false;
+        const errMsg = String(err?.message || '');
+        // If socket closed mid-request, connection.update will retry automatically
+        if (!socketClosed && !errMsg.includes('Connection Closed')) {
+          const latest = pendingSessions.get(sessionId);
+          if (latest && !latest.aborted && latest.status !== 'expired') {
+            latest.status = 'error';
+            latest.error = 'পেয়ারিং কোড পাঠানো যায়নি। নাম্বারটি সঠিক কি না যাচাই করুন।';
           }
         }
-      } else if (method === 'phone' && !pairingRequested && !sock.authState.creds.registered) {
-        pairingRequested = true;
-        setTimeout(async () => {
+      }
+    };
+
+    sock.ev.on('creds.update', async () => {
+      await saveCreds();
+      syncWaFilesToMongo(sessionKey, folderPath).catch(() => {});
+    });
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      const latest = pendingSessions.get(sessionId);
+
+      if (!isRestore && (!latest || latest.aborted || latest.status === 'expired')) {
+        if (!socketClosed) {
+          socketClosed = true;
+          try { sock.end(); } catch (e) {}
+        }
+        return;
+      }
+
+      if (qr && !isRestore) {
+        if (method === 'qr') {
           try {
-            const rawCode = await sock.requestPairingCode(cleanPhone);
-            const formatted = rawCode && rawCode.length === 8
-              ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`
-              : rawCode;
-            if (current) {
-              current.status = 'code_ready';
-              current.pairingCode = formatted;
+            const qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 1 });
+            if (latest && !latest.aborted && latest.status !== 'expired' && latest.status !== 'connected') {
+              latest.status = 'qr_ready';
+              latest.qrDataUrl = qrDataUrl;
+              latest.error = null;
             }
           } catch (err) {
-            if (current) {
-              current.status = 'error';
-              current.error = 'পেয়ারিং কোড পাঠানো যায়নি। নাম্বারটি সঠিক কি না যাচাই করুন।';
+            if (latest) {
+              latest.status = 'error';
+              latest.error = 'QR কোড তৈরি করতে সমস্যা হয়েছে।';
             }
           }
-        }, 250);
-      }
-    }
-
-    if (connection === 'open') {
-      if (current && current.timeoutTimer) {
-        clearTimeout(current.timeoutTimer);
+        } else if (method === 'phone' && !pairingRequested && !sock.authState?.creds?.registered) {
+          setTimeout(() => {
+            triggerPairingCodeRequest();
+          }, 500);
+        }
       }
 
-      const detectedPhone = normalizePhone(sock.user?.id?.split(':')[0] || sock.user?.id?.split('@')[0] || cleanPhone);
-      const detectedName = sock.user?.name || (detectedPhone ? `+${detectedPhone}` : 'WhatsApp User');
+      if (connection === 'open') {
+        if (latest && latest.timeoutTimer) {
+          clearTimeout(latest.timeoutTimer);
+        }
 
-      await syncWaFilesToMongo(sessionKey, folderPath);
+        const detectedPhone = normalizePhone(sock.user?.id?.split(':')[0] || sock.user?.id?.split('@')[0] || cleanPhone);
+        const detectedName = sock.user?.name || (detectedPhone ? `+${detectedPhone}` : 'WhatsApp User');
 
-      const userDoc = await upsertConnectedUser({
-        phone: detectedPhone,
-        name: detectedName,
-        platform: 'whatsapp',
-        method,
-        referredBy,
-        termsAccepted,
-        waSessionKey: sessionKey
-      });
+        await syncWaFilesToMongo(sessionKey, folderPath);
 
-      connectedUserId = userDoc.userId;
-
-      const oldSock = activeWaSockets.get(connectedUserId);
-      if (oldSock && oldSock !== sock) {
-        try { oldSock.end(); } catch (e) {}
-      }
-      activeWaSockets.set(connectedUserId, sock);
-      attachWaMessageListener(sock, connectedUserId, detectedPhone);
-
-      if (!isRestore) {
-        await logLoginEvent({
-          userId: connectedUserId,
+        const userDoc = await upsertConnectedUser({
           phone: detectedPhone,
+          name: detectedName,
           platform: 'whatsapp',
           method,
-          status: 'Success'
+          referredBy,
+          termsAccepted,
+          waSessionKey: sessionKey
         });
+
+        connectedUserId = userDoc.userId;
+
+        const oldSock = activeWaSockets.get(connectedUserId);
+        if (oldSock && oldSock !== sock) {
+          try { oldSock.end(); } catch (e) {}
+        }
+        activeWaSockets.set(connectedUserId, sock);
+        attachWaMessageListener(sock, connectedUserId, detectedPhone);
+
+        if (!isRestore) {
+          await logLoginEvent({
+            userId: connectedUserId,
+            phone: detectedPhone,
+            platform: 'whatsapp',
+            method,
+            status: 'Success'
+          });
+        }
+
+        if (latest) {
+          latest.status = 'connected';
+          latest.user = userDoc;
+          latest.error = null;
+        }
       }
 
-      if (current) {
-        current.status = 'connected';
-        current.user = userDoc;
-      }
-    }
+      if (connection === 'close') {
+        socketClosed = true;
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+        const isRegistered = Boolean(sock.authState?.creds?.registered || sock.authState?.creds?.me);
 
-    if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-
-      if (connectedUserId) {
-        if (!shouldReconnect) {
-          activeWaSockets.delete(connectedUserId);
-          cleanupFolder(folderPath);
-          if (mongoConnected) {
-            await User.updateOne({ userId: connectedUserId }, { sessionStatus: 'disconnected' });
-            await SessionStore.deleteOne({ sessionKey });
+        // Case A: Already connected user session dropped -> auto-reconnect unless logged out
+        if (connectedUserId) {
+          if (isLoggedOut) {
+            activeWaSockets.delete(connectedUserId);
+            cleanupFolder(folderPath);
+            if (mongoConnected) {
+              await User.updateOne({ userId: connectedUserId }, { sessionStatus: 'disconnected' });
+              await SessionStore.deleteOne({ sessionKey });
+            } else {
+              const u = localStore.users.find((x) => x.userId === connectedUserId);
+              if (u) { u.sessionStatus = 'disconnected'; saveLocalStore(); }
+            }
+          } else {
+            setTimeout(() => {
+              startWhatsAppLogin({
+                sessionId: `restore_${Date.now()}`,
+                phone: cleanPhone,
+                method: 'phone',
+                isRestore: true,
+                existingSessionKey: sessionKey
+              }).catch(() => {});
+            }, 5000);
           }
-        } else {
-          setTimeout(() => {
-            startWhatsAppLogin({
-              sessionId: `restore_${Date.now()}`,
-              phone: cleanPhone,
-              method: 'phone',
-              isRestore: true,
-              existingSessionKey: sessionKey
-            }).catch(() => {});
-          }, 5000);
+          return;
         }
-      } else if (!isRestore && current && current.status !== 'expired' && !current.isResending) {
-        if (statusCode === DisconnectReason.loggedOut) {
-          current.status = 'error';
-          current.error = 'ডিভাইস থেকে লগ-আউট করা হয়েছে। আবার চেষ্টা করুন।';
+
+        // Case B: Background restore on boot failed
+        if (isRestore) {
+          if (!isLoggedOut && attempt < 3) {
+            setTimeout(() => launchSocket(attempt + 1).catch(() => {}), 3000);
+          }
+          return;
+        }
+
+        // Case C: Active login flow (QR scan or Pairing Code)
+        if (!latest || latest.aborted || latest.status === 'expired' || latest.isResending) {
+          return;
+        }
+
+        if (isLoggedOut) {
+          cleanupFolder(folderPath);
+          latest.status = 'error';
+          latest.error = 'ডিভাইস থেকে লগ-আউট করা হয়েছে বা সেশন বাতিল হয়েছে। আবার চেষ্টা করুন।';
+          return;
+        }
+
+        // CRITICAL: WhatsApp ALWAYS sends 515 (restartRequired) immediately after QR scan or Pairing Code entry!
+        // Reconnect immediately using the saved credentials in folderPath to reach connection === 'open'.
+        if (isRestartRequired || isRegistered) {
+          setTimeout(() => {
+            launchSocket(attempt + 1).catch((err) => {
+              const s = pendingSessions.get(sessionId);
+              if (s && s.status !== 'connected') {
+                s.status = 'error';
+                s.error = err?.message || 'WhatsApp সেশন সম্পন্ন করা যায়নি। আবার চেষ্টা করুন।';
+              }
+            });
+          }, 300);
+          return;
+        }
+
+        // Transient handshake failure before QR/Pairing or before user confirmed -> retry up to 3 times
+        if (attempt < 3) {
+          if (statusCode === 405) {
+            forceVersionRefresh = true;
+          }
+          setTimeout(() => {
+            launchSocket(attempt + 1).catch(() => {});
+          }, 1200);
+        } else {
+          cleanupFolder(folderPath);
+          latest.status = 'error';
+          latest.error = `WhatsApp সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি (${statusCode || 'Timeout'})। অনুগ্রহ করে আবার চেষ্টা করুন।`;
         }
       }
-    }
-  });
+    });
+  };
+
+  await launchSocket(0);
 }
 
 // ==========================================
@@ -945,7 +1082,23 @@ function attachTgMessageListener(client, userId, phone) {
 }
 
 async function restoreAllSavedSessions() {
-  if (!mongoConnected) return;
+  if (!mongoConnected) {
+    try {
+      const localWaUsers = (localStore.users || []).filter(
+        (u) => u.platform === 'whatsapp' && u.sessionStatus === 'connected' && u.status === 'active' && u.waSessionKey
+      );
+      for (const u of localWaUsers) {
+        startWhatsAppLogin({
+          sessionId: `boot_${u.userId}`,
+          phone: u.phone,
+          method: u.method || 'phone',
+          isRestore: true,
+          existingSessionKey: u.waSessionKey
+        }).catch(() => {});
+      }
+    } catch (e) {}
+    return;
+  }
   try {
     const waUsers = await User.find({ platform: 'whatsapp', sessionStatus: 'connected', status: 'active' });
     for (const u of waUsers) {
@@ -1080,7 +1233,7 @@ app.post('/api/auth/whatsapp/start', async (req, res) => {
   if (policyErr) return res.status(400).json({ ok: false, error: policyErr });
 
   const cleanPhone = normalizePhone(phone, dialCode);
-  if (loginMethod === 'phone' && (!cleanPhone || cleanPhone.length < 10)) {
+  if (loginMethod === 'phone' && (!cleanPhone || cleanPhone.length < 8)) {
     return res.status(400).json({ ok: false, error: 'সঠিক মোবাইল নাম্বার দিন।' });
   }
 
@@ -1099,6 +1252,7 @@ app.post('/api/auth/whatsapp/start', async (req, res) => {
     pairingCode: null,
     user: null,
     error: null,
+    aborted: false,
     expiresAt,
     timeoutTimer: null
   });
@@ -1132,6 +1286,7 @@ app.post('/api/auth/whatsapp/resend', async (req, res) => {
   }
 
   s.isResending = true;
+  s.aborted = true;
   if (s.sock) {
     try { s.sock.end(); } catch (e) {}
   }
@@ -1143,6 +1298,7 @@ app.post('/api/auth/whatsapp/resend', async (req, res) => {
 
   enqueueLoginTask(async () => {
     s.isResending = false;
+    s.aborted = false;
     await startWhatsAppLogin({
       sessionId,
       phone: s.phone,
@@ -2042,6 +2198,7 @@ async function bootstrap() {
     }
   } else {
     console.log('MONGODB_URI not set, running in Local JSON Mode');
+    await restoreAllSavedSessions();
   }
 
   app.listen(PORT, () => {
