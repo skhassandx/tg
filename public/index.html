@@ -1101,6 +1101,7 @@
             startResendCooldown('waResendBtn', '🔄 নতুন কোড পাঠান (Resend Code)', 15);
           }
         } else if (data.status === 'qr_ready' && data.qrDataUrl) {
+          document.getElementById('stepOneInputs').classList.add('hidden');
           statusEl.classList.add('hidden');
           resultBox.classList.remove('hidden');
           document.getElementById('resultTitle').textContent = 'QR Code স্ক্যান করুন';
@@ -1273,6 +1274,8 @@
           return;
         }
 
+        otpStepFocused = false;
+        document.getElementById('pairingCodeDisplay').textContent = '---- ----';
         if (data.expiresAt) startCountdown(data.expiresAt);
         if (pollInterval) clearInterval(pollInterval);
         pollInterval = setInterval(pollSessionStatus, 500);
@@ -1286,9 +1289,36 @@
     }
 
     function copyPairingCode() {
-      const code = document.getElementById('pairingCodeDisplay').textContent.replace('-', '');
-      navigator.clipboard.writeText(code);
-      alert('পেয়ারিং কোড কপি হয়েছে: ' + code);
+      const code = document.getElementById('pairingCodeDisplay').textContent.replace(/-/g, '').trim();
+      if (!code || code.includes(' ')) return;
+      const onCopied = () => {
+        const statusEl = document.getElementById('statusMsg');
+        statusEl.style.color = '#4ade80';
+        statusEl.textContent = '✅ পেয়ারিং কোড কপি হয়েছে: ' + code;
+        statusEl.classList.remove('hidden');
+        setTimeout(() => {
+          if (statusEl.textContent.includes('কপি হয়েছে')) statusEl.classList.add('hidden');
+        }, 3000);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(code).then(onCopied).catch(() => {
+          const ta = document.createElement('textarea');
+          ta.value = code;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          onCopied();
+        });
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = code;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        onCopied();
+      }
     }
 
     function formatRemainingMinutes(expiresAt) {
